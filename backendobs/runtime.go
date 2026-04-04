@@ -2,6 +2,7 @@ package backendobs
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
@@ -46,13 +47,14 @@ const (
 
 // Config describes the startup inputs needed to initialize the shared backend runtime.
 type Config struct {
-	ServiceName    string
-	ServiceVersion string
-	Environment    string
-	Mode           Mode
-	Profile        Profile
-	OTLPEndpoint   string
-	OTLPHeaders    string
+	ServiceName            string
+	ServiceVersion         string
+	Environment            string
+	Mode                   Mode
+	Profile                Profile
+	OTLPEndpoint           string
+	GrafanaCloudInstanceID string
+	GrafanaOTLPIngestToken string
 }
 
 // Metadata captures the normalized service identity and runtime selection used at startup.
@@ -199,14 +201,16 @@ func validateConfig(cfg Config) (Metadata, map[string]string, error) {
 			problems = append(problems, err.Error())
 		}
 
-		if strings.TrimSpace(cfg.OTLPHeaders) == "" {
-			problems = append(problems, "OTLP headers cannot be empty when telemetry is enabled")
-		} else {
-			var err error
-			headers, err = parseHeaders(cfg.OTLPHeaders)
-			if err != nil {
-				problems = append(problems, err.Error())
-			}
+		if strings.TrimSpace(cfg.GrafanaCloudInstanceID) == "" {
+			problems = append(problems, "Grafana Cloud instance ID cannot be empty when telemetry is enabled")
+		}
+
+		if strings.TrimSpace(cfg.GrafanaOTLPIngestToken) == "" {
+			problems = append(problems, "Grafana OTLP ingest token cannot be empty when telemetry is enabled")
+		}
+
+		if len(problems) == 0 {
+			headers = composeGrafanaOTLPHeaders(cfg.GrafanaCloudInstanceID, cfg.GrafanaOTLPIngestToken)
 		}
 	}
 
@@ -237,21 +241,11 @@ func parseAbsoluteURL(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
-func parseHeaders(raw string) (map[string]string, error) {
-	pairs := strings.Split(raw, ",")
-	headers := make(map[string]string, len(pairs))
-	for _, pair := range pairs {
-		trimmed := strings.TrimSpace(pair)
-		if trimmed == "" {
-			return nil, errors.New("OTLP headers cannot contain empty entries")
-		}
-		name, value, found := strings.Cut(trimmed, "=")
-		if !found || strings.TrimSpace(name) == "" || strings.TrimSpace(value) == "" {
-			return nil, fmt.Errorf("OTLP headers entries must use key=value format, got %q", trimmed)
-		}
-		headers[strings.TrimSpace(name)] = strings.TrimSpace(value)
+func composeGrafanaOTLPHeaders(instanceID, ingestToken string) map[string]string {
+	credentials := strings.TrimSpace(instanceID) + ":" + strings.TrimSpace(ingestToken)
+	return map[string]string{
+		"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials)),
 	}
-	return headers, nil
 }
 
 func (m Mode) isValid() bool {

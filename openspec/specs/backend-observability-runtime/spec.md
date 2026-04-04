@@ -26,8 +26,16 @@ It SHALL avoid embedding provider-specific wiring in each service.
 
 - **WHEN** a backend service initializes the shared observability runtime with
   telemetry mode `direct_otlp` or `collector_gateway`
-- **THEN** the package MUST require an OTLP endpoint and OTLP headers in the
-  shared config contract before initialization succeeds
+- **THEN** the package MUST require an OTLP endpoint, Grafana Cloud instance
+  ID, and Grafana OTLP ingest token in the shared config contract before
+  initialization succeeds
+
+#### Scenario: OTLP auth headers are composed inside the shared package
+
+- **WHEN** a backend service provides the Grafana Cloud instance ID and ingest
+  token to the shared runtime
+- **THEN** the package MUST compose the OTLP Basic auth header internally
+  instead of requiring services to provide prebuilt header strings
 
 ### Requirement: Shared runtime exposes consistent backend identity metadata
 

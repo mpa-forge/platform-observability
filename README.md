@@ -55,7 +55,8 @@ At a high level, backend services pass:
 - service identity: `service name`, `service version`, `environment`
 - runtime mode: `disabled`, `direct_otlp`, `collector_gateway`
 - telemetry profile: `balanced`, `cost`, `debug`
-- OTLP endpoint and headers when telemetry is enabled
+- OTLP endpoint, Grafana instance ID, and Grafana ingest token when telemetry
+  is enabled
 
 The package returns a runtime handle with startup metadata and a shutdown
 method that services can call during process teardown.
