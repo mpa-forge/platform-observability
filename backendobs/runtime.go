@@ -1,0 +1,273 @@
+package backendobs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otlploghttp "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
+	"go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+)
+
+// Mode identifies which telemetry delivery path the runtime should use.
+type Mode string
+
+const (
+	// ModeDisabled keeps the service runnable before exporter wiring is needed.
+	ModeDisabled Mode = "disabled"
+	// ModeDirectOTLP exports directly to the OTLP endpoint, matching the Cloud Run path.
+	ModeDirectOTLP Mode = "direct_otlp"
+	// ModeCollectorGateway exports to a collector or alloy gateway, matching the GKE path.
+	ModeCollectorGateway Mode = "collector_gateway"
+)
+
+// Profile identifies the runtime telemetry policy selection.
+type Profile string
+
+const (
+	// ProfileBalanced is the standard baseline profile.
+	ProfileBalanced Profile = "balanced"
+	// ProfileCost reduces telemetry detail to stay within usage budgets.
+	ProfileCost Profile = "cost"
+	// ProfileDebug increases detail temporarily for incident diagnosis.
+	ProfileDebug Profile = "debug"
+)
+
+// Config describes the startup inputs needed to initialize the shared backend runtime.
+type Config struct {
+	ServiceName    string
+	ServiceVersion string
+	Environment    string
+	Mode           Mode
+	Profile        Profile
+	OTLPEndpoint   string
+	OTLPHeaders    string
+}
+
+// Metadata captures the normalized service identity and runtime selection used at startup.
+type Metadata struct {
+	ServiceName    string
+	ServiceVersion string
+	Environment    string
+	Mode           Mode
+	Profile        Profile
+}
+
+// Runtime owns the providers/exporters initialized by the shared observability contract.
+type Runtime struct {
+	metadata      Metadata
+	shutdownFuncs []func(context.Context) error
+}
+
+// Init validates the shared config contract and initializes the backend observability runtime.
+func Init(ctx context.Context, cfg Config) (*Runtime, error) {
+	metadata, parsedHeaders, err := validateConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	runtime := &Runtime{metadata: metadata}
+	if metadata.Mode == ModeDisabled {
+		return runtime, nil
+	}
+
+	res, err := newResource(ctx, metadata)
+	if err != nil {
+		return nil, fmt.Errorf("build observability resource: %w", err)
+	}
+
+	traceExporter, err := otlptracehttp.New(ctx,
+		otlptracehttp.WithEndpointURL(cfg.OTLPEndpoint),
+		otlptracehttp.WithHeaders(parsedHeaders),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create trace exporter: %w", err)
+	}
+	traceProvider := trace.NewTracerProvider(
+		trace.WithBatcher(traceExporter),
+		trace.WithResource(res),
+	)
+	otel.SetTracerProvider(traceProvider)
+	runtime.shutdownFuncs = append(runtime.shutdownFuncs, traceProvider.Shutdown)
+
+	metricExporter, err := otlpmetrichttp.New(ctx,
+		otlpmetrichttp.WithEndpointURL(cfg.OTLPEndpoint),
+		otlpmetrichttp.WithHeaders(parsedHeaders),
+	)
+	if err != nil {
+		_ = runtime.Shutdown(ctx)
+		return nil, fmt.Errorf("create metric exporter: %w", err)
+	}
+	metricProvider := metric.NewMeterProvider(
+		metric.WithResource(res),
+		metric.WithReader(metric.NewPeriodicReader(metricExporter)),
+	)
+	otel.SetMeterProvider(metricProvider)
+	runtime.shutdownFuncs = append(runtime.shutdownFuncs, metricProvider.Shutdown)
+
+	logExporter, err := otlploghttp.New(ctx,
+		otlploghttp.WithEndpointURL(cfg.OTLPEndpoint),
+		otlploghttp.WithHeaders(parsedHeaders),
+	)
+	if err != nil {
+		_ = runtime.Shutdown(ctx)
+		return nil, fmt.Errorf("create log exporter: %w", err)
+	}
+	logProvider := sdklog.NewLoggerProvider(
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(logExporter)),
+		sdklog.WithResource(res),
+	)
+	runtime.shutdownFuncs = append(runtime.shutdownFuncs, logProvider.Shutdown)
+
+	otel.SetTextMapPropagator(
+		propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}),
+	)
+
+	return runtime, nil
+}
+
+// Metadata returns the normalized identity/runtime information for startup diagnostics.
+func (r *Runtime) Metadata() Metadata {
+	if r == nil {
+		return Metadata{}
+	}
+	return r.metadata
+}
+
+// Shutdown closes any providers/exporters created by Init. It is safe to call once even when telemetry is disabled.
+func (r *Runtime) Shutdown(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+
+	var errs []error
+	for i := len(r.shutdownFuncs) - 1; i >= 0; i-- {
+		if err := r.shutdownFuncs[i](ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	r.shutdownFuncs = nil
+
+	return errors.Join(errs...)
+}
+
+func validateConfig(cfg Config) (Metadata, map[string]string, error) {
+	metadata := Metadata{
+		ServiceName:    strings.TrimSpace(cfg.ServiceName),
+		ServiceVersion: strings.TrimSpace(cfg.ServiceVersion),
+		Environment:    strings.TrimSpace(cfg.Environment),
+		Mode:           cfg.Mode,
+		Profile:        cfg.Profile,
+	}
+	if metadata.ServiceVersion == "" {
+		metadata.ServiceVersion = "dev"
+	}
+	if metadata.Profile == "" {
+		metadata.Profile = ProfileBalanced
+	}
+
+	var problems []string
+	if metadata.ServiceName == "" {
+		problems = append(problems, "service name cannot be empty")
+	}
+	if metadata.Environment == "" {
+		problems = append(problems, "environment cannot be empty")
+	}
+	if !metadata.Mode.isValid() {
+		problems = append(problems, fmt.Sprintf("mode must be one of %q, %q, or %q", ModeDisabled, ModeDirectOTLP, ModeCollectorGateway))
+	}
+	if !metadata.Profile.isValid() {
+		problems = append(problems, fmt.Sprintf("profile must be one of %q, %q, or %q", ProfileBalanced, ProfileCost, ProfileDebug))
+	}
+
+	headers := map[string]string{}
+	if metadata.Mode != ModeDisabled {
+		if strings.TrimSpace(cfg.OTLPEndpoint) == "" {
+			problems = append(problems, "OTLP endpoint cannot be empty when telemetry is enabled")
+		} else if _, err := parseAbsoluteURL(cfg.OTLPEndpoint); err != nil {
+			problems = append(problems, err.Error())
+		}
+
+		if strings.TrimSpace(cfg.OTLPHeaders) == "" {
+			problems = append(problems, "OTLP headers cannot be empty when telemetry is enabled")
+		} else {
+			var err error
+			headers, err = parseHeaders(cfg.OTLPHeaders)
+			if err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+
+	if len(problems) > 0 {
+		return Metadata{}, nil, fmt.Errorf("invalid backend observability configuration:\n- %s", strings.Join(problems, "\n- "))
+	}
+
+	return metadata, headers, nil
+}
+
+func newResource(ctx context.Context, metadata Metadata) (*resource.Resource, error) {
+	return resource.New(ctx,
+		resource.WithAttributes(
+			semconv.ServiceName(metadata.ServiceName),
+			semconv.ServiceVersion(metadata.ServiceVersion),
+			semconv.DeploymentEnvironment(metadata.Environment),
+			attribute.String("platform.observability.runtime_mode", string(metadata.Mode)),
+			attribute.String("platform.observability.telemetry_profile", string(metadata.Profile)),
+		),
+	)
+}
+
+func parseAbsoluteURL(raw string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, fmt.Errorf("OTLP endpoint must be an absolute URL, got %q", raw)
+	}
+	return parsed, nil
+}
+
+func parseHeaders(raw string) (map[string]string, error) {
+	pairs := strings.Split(raw, ",")
+	headers := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		trimmed := strings.TrimSpace(pair)
+		if trimmed == "" {
+			return nil, errors.New("OTLP headers cannot contain empty entries")
+		}
+		name, value, found := strings.Cut(trimmed, "=")
+		if !found || strings.TrimSpace(name) == "" || strings.TrimSpace(value) == "" {
+			return nil, fmt.Errorf("OTLP headers entries must use key=value format, got %q", trimmed)
+		}
+		headers[strings.TrimSpace(name)] = strings.TrimSpace(value)
+	}
+	return headers, nil
+}
+
+func (m Mode) isValid() bool {
+	switch m {
+	case ModeDisabled, ModeDirectOTLP, ModeCollectorGateway:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p Profile) isValid() bool {
+	switch p {
+	case ProfileBalanced, ProfileCost, ProfileDebug:
+		return true
+	default:
+		return false
+	}
+}
