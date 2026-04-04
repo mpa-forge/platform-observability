@@ -38,8 +38,8 @@ Backend services build a `backendobs.Config`, call `backendobs.Init(...)`, log
 metadata from the returned runtime, and defer `Runtime.Shutdown(...)` during
 process teardown.
 
-The package requires OTLP endpoint and header values whenever telemetry mode is
-`direct_otlp` or `collector_gateway`.
+The package requires the OTLP endpoint plus Grafana OTLP token ingredients
+whenever telemetry mode is `direct_otlp` or `collector_gateway`.
 
 ## Shared Runtime Contract
 
@@ -49,6 +49,15 @@ The package requires OTLP endpoint and header values whenever telemetry mode is
 - `Mode` selects the export path.
 - `Profile` defaults to `balanced` and exists as the Phase 2 hook point for the
   later telemetry budget policy.
+- `OTLPEndpoint` identifies the Grafana Cloud OTLP gateway endpoint.
+- `GrafanaCloudInstanceID` identifies the Grafana stack instance used in the
+  Basic auth payload.
+- `GrafanaOTLPIngestToken` is the secret token read from GSM for telemetry
+  export.
+
+The package composes the OTLP `Authorization` header at runtime from
+`GrafanaCloudInstanceID:GrafanaOTLPIngestToken` and keeps that composition out
+of application startup code.
 
 ## Startup Diagnostics
 

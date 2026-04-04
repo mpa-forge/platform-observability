@@ -49,7 +49,8 @@ func TestInitEnabledModeRequiresExporterSettings(t *testing.T) {
 	message := err.Error()
 	for _, want := range []string{
 		"OTLP endpoint cannot be empty",
-		"OTLP headers cannot be empty",
+		"Grafana Cloud instance ID cannot be empty",
+		"Grafana OTLP ingest token cannot be empty",
 	} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("Init() error = %q, want substring %q", message, want)
@@ -64,13 +65,14 @@ func TestInitEnabledModeReturnsRuntimeMetadata(t *testing.T) {
 	defer server.Close()
 
 	runtime, err := Init(context.Background(), Config{
-		ServiceName:    "backend-api",
-		ServiceVersion: "1.2.3",
-		Environment:    "rc",
-		Mode:           ModeCollectorGateway,
-		Profile:        ProfileCost,
-		OTLPEndpoint:   server.URL,
-		OTLPHeaders:    "Authorization=Basic abc123",
+		ServiceName:            "backend-api",
+		ServiceVersion:         "1.2.3",
+		Environment:            "rc",
+		Mode:                   ModeCollectorGateway,
+		Profile:                ProfileCost,
+		OTLPEndpoint:           server.URL,
+		GrafanaCloudInstanceID: "1546554",
+		GrafanaOTLPIngestToken: "secret-token",
 	})
 	if err != nil {
 		t.Fatalf("Init() error = %v", err)
@@ -90,5 +92,12 @@ func TestInitEnabledModeReturnsRuntimeMetadata(t *testing.T) {
 	}
 	if metadata.ServiceVersion != "1.2.3" {
 		t.Fatalf("ServiceVersion = %q, want %q", metadata.ServiceVersion, "1.2.3")
+	}
+}
+
+func TestComposeGrafanaOTLPHeadersUsesBasicAuth(t *testing.T) {
+	headers := composeGrafanaOTLPHeaders("1546554", "token-value")
+	if got := headers["Authorization"]; got != "Basic MTU0NjU1NDp0b2tlbi12YWx1ZQ==" {
+		t.Fatalf("Authorization header = %q, want Basic auth payload", got)
 	}
 }
