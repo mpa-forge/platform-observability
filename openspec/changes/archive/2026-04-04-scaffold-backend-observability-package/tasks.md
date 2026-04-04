@@ -11,9 +11,9 @@
 
 ## 2. Backend API Integration
 
-- [ ] 2.1 Update `backend-api` config to load `OBS_TELEMETRY_PROFILE` and the
+- [x] 2.1 Update `backend-api` config to load `OBS_TELEMETRY_PROFILE` and the
   shared service identity inputs needed by the new package.
-- [ ] 2.2 Initialize and shut down the shared observability runtime from API
+- [x] 2.2 Initialize and shut down the shared observability runtime from API
   startup, and surface the shared startup metadata in logs and tests.
-- [ ] 2.3 Validate the shared repo and `backend-api`, then update the OpenSpec
+- [x] 2.3 Validate the shared repo and `backend-api`, then update the OpenSpec
   tasks and task-tracking docs to reflect the completed integration.
