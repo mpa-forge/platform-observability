@@ -1,0 +1,2 @@
+# Ignore local tool outputs
+.bin/
