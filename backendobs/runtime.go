@@ -7,19 +7,26 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	otlploghttp "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	metricapi "go.opentelemetry.io/otel/metric"
+	noopmetric "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
-	"go.opentelemetry.io/otel/sdk/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
-	"go.opentelemetry.io/otel/sdk/trace"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	traceapi "go.opentelemetry.io/otel/trace"
+	nooptrace "go.opentelemetry.io/otel/trace/noop"
 )
+
+const instrumentationScope = "github.com/mpa-forge/platform-observability/backendobs"
 
 // Mode identifies which telemetry delivery path the runtime should use.
 type Mode string
@@ -70,6 +77,12 @@ type Metadata struct {
 type Runtime struct {
 	metadata      Metadata
 	shutdownFuncs []func(context.Context) error
+	tracer        traceapi.Tracer
+	meter         metricapi.Meter
+	propagator    propagation.TextMapPropagator
+	instrumentMu  sync.Mutex
+	counters      map[string]metricapi.Int64Counter
+	histograms    map[string]metricapi.Float64Histogram
 }
 
 // Init validates the shared config contract and initializes the backend observability runtime.
@@ -79,9 +92,14 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, err
 	}
 
-	runtime := &Runtime{metadata: metadata}
+	textMapPropagator := propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
 	if metadata.Mode == ModeDisabled {
-		return runtime, nil
+		return newRuntime(
+			metadata,
+			nooptrace.NewTracerProvider(),
+			noopmetric.NewMeterProvider(),
+			textMapPropagator,
+		), nil
 	}
 
 	res, err := newResource(ctx, metadata)
@@ -89,6 +107,7 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, fmt.Errorf("build observability resource: %w", err)
 	}
 
+	runtime := newRuntime(metadata, nil, nil, textMapPropagator)
 	traceExporter, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpointURL(cfg.OTLPEndpoint),
 		otlptracehttp.WithHeaders(parsedHeaders),
@@ -96,12 +115,13 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create trace exporter: %w", err)
 	}
-	traceProvider := trace.NewTracerProvider(
-		trace.WithBatcher(traceExporter),
-		trace.WithResource(res),
+	traceProvider := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(traceExporter),
+		sdktrace.WithResource(res),
 	)
 	otel.SetTracerProvider(traceProvider)
 	runtime.shutdownFuncs = append(runtime.shutdownFuncs, traceProvider.Shutdown)
+	runtime.tracer = traceProvider.Tracer(instrumentationScope)
 
 	metricExporter, err := otlpmetrichttp.New(ctx,
 		otlpmetrichttp.WithEndpointURL(cfg.OTLPEndpoint),
@@ -111,12 +131,13 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = runtime.Shutdown(ctx)
 		return nil, fmt.Errorf("create metric exporter: %w", err)
 	}
-	metricProvider := metric.NewMeterProvider(
-		metric.WithResource(res),
-		metric.WithReader(metric.NewPeriodicReader(metricExporter)),
+	metricProvider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithResource(res),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter)),
 	)
 	otel.SetMeterProvider(metricProvider)
 	runtime.shutdownFuncs = append(runtime.shutdownFuncs, metricProvider.Shutdown)
+	runtime.meter = metricProvider.Meter(instrumentationScope)
 
 	logExporter, err := otlploghttp.New(ctx,
 		otlploghttp.WithEndpointURL(cfg.OTLPEndpoint),
@@ -132,9 +153,7 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 	)
 	runtime.shutdownFuncs = append(runtime.shutdownFuncs, logProvider.Shutdown)
 
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}),
-	)
+	otel.SetTextMapPropagator(textMapPropagator)
 
 	return runtime, nil
 }
@@ -162,6 +181,32 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.shutdownFuncs = nil
 
 	return errors.Join(errs...)
+}
+
+func newRuntime(
+	metadata Metadata,
+	tracerProvider traceapi.TracerProvider,
+	meterProvider metricapi.MeterProvider,
+	propagator propagation.TextMapPropagator,
+) *Runtime {
+	if tracerProvider == nil {
+		tracerProvider = nooptrace.NewTracerProvider()
+	}
+	if meterProvider == nil {
+		meterProvider = noopmetric.NewMeterProvider()
+	}
+	if propagator == nil {
+		propagator = propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
+	}
+
+	return &Runtime{
+		metadata:   metadata,
+		tracer:     tracerProvider.Tracer(instrumentationScope),
+		meter:      meterProvider.Meter(instrumentationScope),
+		propagator: propagator,
+		counters:   map[string]metricapi.Int64Counter{},
+		histograms: map[string]metricapi.Float64Histogram{},
+	}
 }
 
 func validateConfig(cfg Config) (Metadata, map[string]string, error) {

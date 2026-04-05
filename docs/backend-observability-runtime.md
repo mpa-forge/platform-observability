@@ -2,9 +2,12 @@
 
 ## Purpose
 
-`backendobs` provides the shared backend observability startup contract for the
-platform blueprint. Phase 2 uses it to stop `backend-api` from owning its own
-telemetry bootstrap path.
+`backendobs` provides the shared backend observability startup contract and the
+first reusable backend-service helper facade for the platform blueprint.
+Phase 2 used it to stop `backend-api` from owning its own telemetry bootstrap
+path. Phase 3 expands it so backend services can also instrument inbound HTTP
+requests, child spans, simple metrics, and trace-correlated logs without
+working directly with raw OTEL providers for the common path.
 
 ## What It Owns
 
@@ -24,13 +27,13 @@ telemetry bootstrap path.
   - telemetry profile
 - exporter and provider initialization for traces, metrics, and logs
 - one runtime handle with startup metadata and shutdown behavior
-
-## What It Does Not Own Yet
-
-- full endpoint, database, or business instrumentation
-- final Grafana budget policy enforcement
-- frontend or browser telemetry
-- backend-worker adoption
+- reusable helper methods for:
+  - inbound HTTP middleware
+  - child span creation
+  - error recording on the active span
+  - simple counter and duration metric recording
+  - trace-correlation fields for structured logs
+  - optional propagation helpers for non-standard boundaries
 
 ## Initialization Pattern
 
@@ -59,6 +62,130 @@ The package composes the OTLP `Authorization` header at runtime from
 `GrafanaCloudInstanceID:GrafanaOTLPIngestToken` and keeps that composition out
 of application startup code.
 
+## Facade Methods
+
+The common helper surface currently centers on the returned `Runtime`:
+
+- `Middleware(...)`: start or continue inbound server spans and record baseline
+  request metrics
+- `StartSpan(...)`: create child spans from an active context
+- `RecordError(...)`: mark the active span as failed and record an exception
+- `Count(...)`: increment a named counter without manual instrument setup
+- `ObserveDuration(...)`: record a named duration histogram in seconds
+- `CorrelationAttrs(...)`: derive `slog`-ready trace correlation fields from
+  the active context
+- `Inject(...)` / `Extract(...)`: optional propagation helpers for outbound or
+  non-standard boundaries
+
+Most services should mainly use `Middleware(...)`, `StartSpan(...)`,
+`Count(...)`, `ObserveDuration(...)`, and `CorrelationAttrs(...)`.
+
+## Usage
+
+### Startup
+
+```go
+obsRuntime, err := backendobs.Init(ctx, backendobs.Config{
+    ServiceName:            "backend-api",
+    ServiceVersion:         buildVersion(),
+    Environment:            cfg.AppEnv,
+    Mode:                   backendobs.Mode(cfg.Telemetry.Mode),
+    Profile:                backendobs.Profile(cfg.Telemetry.Profile),
+    OTLPEndpoint:           cfg.Telemetry.OTLPEndpoint.String(),
+    GrafanaCloudInstanceID: cfg.Telemetry.InstanceID,
+    GrafanaOTLPIngestToken: cfg.Telemetry.IngestToken,
+})
+if err != nil {
+    return err
+}
+defer obsRuntime.Shutdown(ctx)
+```
+
+### `Middleware(...)`
+
+```go
+router.Use(obsRuntime.Middleware(backendobs.HTTPMiddlewareConfig{
+    Operation: "http.server",
+    RouteLabel: func(r *http.Request) string {
+        return chi.RouteContext(r.Context()).RoutePattern()
+    },
+    SpanName: func(r *http.Request) string {
+        route := chi.RouteContext(r.Context()).RoutePattern()
+        return r.Method + " " + route
+    },
+}))
+```
+
+This middleware:
+
+- continues the inbound trace if the request already carries trace headers
+- creates one inbound server span when telemetry is enabled
+- records baseline request count and duration metrics
+- uses the normalized route label instead of the raw URL path
+
+### `StartSpan(...)`
+
+```go
+func loadProfile(ctx context.Context, obsRuntime *backendobs.Runtime) error {
+    ctx, span := obsRuntime.StartSpan(ctx, "profile.load")
+    defer span.End()
+
+    // database or service work here
+    return nil
+}
+```
+
+### `Count(...)`
+
+```go
+_ = obsRuntime.Count(
+    ctx,
+    "user.profile.ensure.count",
+    1,
+    attribute.String("result", "created"),
+)
+```
+
+### `ObserveDuration(...)`
+
+```go
+startedAt := time.Now()
+// work here
+_ = obsRuntime.ObserveDuration(
+    ctx,
+    "user.profile.ensure.duration",
+    time.Since(startedAt),
+    attribute.String("result", "created"),
+)
+```
+
+### `CorrelationAttrs(...)`
+
+```go
+logger.Info(
+    "http request completed",
+    append([]slog.Attr{
+        slog.String("method", r.Method),
+        slog.Int("status", statusCode),
+    }, obsRuntime.CorrelationAttrs(r.Context())...)...,
+)
+```
+
+When a request is running inside an active span, `CorrelationAttrs(...)`
+returns `trace_id`, `span_id`, and `trace_sampled`.
+
+### `Inject(...)` and `Extract(...)`
+
+Most HTTP services do not need to call `Extract(...)` directly because the
+shared middleware already does that for normal inbound requests.
+
+These helpers are mainly for lower-level cases such as:
+
+- writing trace headers onto outbound HTTP requests
+- reading trace context from non-standard carriers
+- custom server or worker boundaries that do not already go through the shared
+  middleware
+
 ## Startup Diagnostics
 
 Services should log the runtime metadata after initialization, including:
@@ -69,5 +196,5 @@ Services should log the runtime metadata after initialization, including:
 - telemetry mode
 - telemetry profile
 
-That keeps Phase 2 startup transparent without overstating the depth of current
-instrumentation.
+That keeps runtime startup transparent while the request-level helper facade
+stays reusable across backend services.
