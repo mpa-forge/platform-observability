@@ -7,19 +7,28 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	otlploghttp "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	logapi "go.opentelemetry.io/otel/log"
+	metricapi "go.opentelemetry.io/otel/metric"
+	noopmetric "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
-	"go.opentelemetry.io/otel/sdk/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
-	"go.opentelemetry.io/otel/sdk/trace"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	traceapi "go.opentelemetry.io/otel/trace"
+	nooptrace "go.opentelemetry.io/otel/trace/noop"
 )
+
+const instrumentationScope = "github.com/mpa-forge/platform-observability/backendobs"
 
 // Mode identifies which telemetry delivery path the runtime should use.
 type Mode string
@@ -69,7 +78,14 @@ type Metadata struct {
 // Runtime owns the providers/exporters initialized by the shared observability contract.
 type Runtime struct {
 	metadata      Metadata
+	policy        Policy
 	shutdownFuncs []func(context.Context) error
+	tracer        traceapi.Tracer
+	meter         metricapi.Meter
+	propagator    propagation.TextMapPropagator
+	instrumentMu  sync.Mutex
+	counters      map[string]metricapi.Int64Counter
+	histograms    map[string]metricapi.Float64Histogram
 }
 
 // Init validates the shared config contract and initializes the backend observability runtime.
@@ -78,10 +94,17 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	policy := resolvePolicy(metadata)
 
-	runtime := &Runtime{metadata: metadata}
+	textMapPropagator := propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
 	if metadata.Mode == ModeDisabled {
-		return runtime, nil
+		return newRuntime(
+			metadata,
+			policy,
+			nooptrace.NewTracerProvider(),
+			noopmetric.NewMeterProvider(),
+			textMapPropagator,
+		), nil
 	}
 
 	res, err := newResource(ctx, metadata)
@@ -89,6 +112,7 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, fmt.Errorf("build observability resource: %w", err)
 	}
 
+	runtime := newRuntime(metadata, policy, nil, nil, textMapPropagator)
 	traceExporter, err := otlptracehttp.New(ctx,
 		otlptracehttp.WithEndpointURL(cfg.OTLPEndpoint),
 		otlptracehttp.WithHeaders(parsedHeaders),
@@ -96,12 +120,17 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create trace exporter: %w", err)
 	}
-	traceProvider := trace.NewTracerProvider(
-		trace.WithBatcher(traceExporter),
-		trace.WithResource(res),
+	traceProvider := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithBatcher(&traceFilteringExporter{
+			next:   traceExporter,
+			policy: policy,
+		}),
+		sdktrace.WithResource(res),
 	)
 	otel.SetTracerProvider(traceProvider)
 	runtime.shutdownFuncs = append(runtime.shutdownFuncs, traceProvider.Shutdown)
+	runtime.tracer = traceProvider.Tracer(instrumentationScope)
 
 	metricExporter, err := otlpmetrichttp.New(ctx,
 		otlpmetrichttp.WithEndpointURL(cfg.OTLPEndpoint),
@@ -111,12 +140,13 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = runtime.Shutdown(ctx)
 		return nil, fmt.Errorf("create metric exporter: %w", err)
 	}
-	metricProvider := metric.NewMeterProvider(
-		metric.WithResource(res),
-		metric.WithReader(metric.NewPeriodicReader(metricExporter)),
+	metricProvider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithResource(res),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter)),
 	)
 	otel.SetMeterProvider(metricProvider)
 	runtime.shutdownFuncs = append(runtime.shutdownFuncs, metricProvider.Shutdown)
+	runtime.meter = metricProvider.Meter(instrumentationScope)
 
 	logExporter, err := otlploghttp.New(ctx,
 		otlploghttp.WithEndpointURL(cfg.OTLPEndpoint),
@@ -127,14 +157,15 @@ func Init(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, fmt.Errorf("create log exporter: %w", err)
 	}
 	logProvider := sdklog.NewLoggerProvider(
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(logExporter)),
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(&logFilteringExporter{
+			next:   logExporter,
+			policy: policy,
+		})),
 		sdklog.WithResource(res),
 	)
 	runtime.shutdownFuncs = append(runtime.shutdownFuncs, logProvider.Shutdown)
 
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}),
-	)
+	otel.SetTextMapPropagator(textMapPropagator)
 
 	return runtime, nil
 }
@@ -145,6 +176,14 @@ func (r *Runtime) Metadata() Metadata {
 		return Metadata{}
 	}
 	return r.metadata
+}
+
+// Policy returns the resolved profile behavior for startup diagnostics and tests.
+func (r *Runtime) Policy() Policy {
+	if r == nil {
+		return Policy{}
+	}
+	return r.policy
 }
 
 // Shutdown closes any providers/exporters created by Init. It is safe to call once even when telemetry is disabled.
@@ -162,6 +201,34 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.shutdownFuncs = nil
 
 	return errors.Join(errs...)
+}
+
+func newRuntime(
+	metadata Metadata,
+	policy Policy,
+	tracerProvider traceapi.TracerProvider,
+	meterProvider metricapi.MeterProvider,
+	propagator propagation.TextMapPropagator,
+) *Runtime {
+	if tracerProvider == nil {
+		tracerProvider = nooptrace.NewTracerProvider()
+	}
+	if meterProvider == nil {
+		meterProvider = noopmetric.NewMeterProvider()
+	}
+	if propagator == nil {
+		propagator = propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
+	}
+
+	return &Runtime{
+		metadata:   metadata,
+		policy:     policy,
+		tracer:     tracerProvider.Tracer(instrumentationScope),
+		meter:      meterProvider.Meter(instrumentationScope),
+		propagator: propagator,
+		counters:   map[string]metricapi.Int64Counter{},
+		histograms: map[string]metricapi.Float64Histogram{},
+	}
 }
 
 func validateConfig(cfg Config) (Metadata, map[string]string, error) {
@@ -246,6 +313,86 @@ func composeGrafanaOTLPHeaders(instanceID, ingestToken string) map[string]string
 	return map[string]string{
 		"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials)),
 	}
+}
+
+type traceFilteringExporter struct {
+	next   sdktrace.SpanExporter
+	policy Policy
+}
+
+func (e *traceFilteringExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	forcedTraceIDs := map[traceapi.TraceID]struct{}{}
+	for _, span := range spans {
+		if shouldForceSampleSpan(span, e.policy) {
+			forcedTraceIDs[span.SpanContext().TraceID()] = struct{}{}
+		}
+	}
+
+	filtered := make([]sdktrace.ReadOnlySpan, 0, len(spans))
+	for _, span := range spans {
+		_, forced := forcedTraceIDs[span.SpanContext().TraceID()]
+		if shouldExportTrace(span.SpanContext().TraceID(), forced, e.policy) {
+			filtered = append(filtered, span)
+		}
+	}
+
+	if len(filtered) == 0 {
+		return nil
+	}
+
+	return e.next.ExportSpans(ctx, filtered)
+}
+
+func (e *traceFilteringExporter) Shutdown(ctx context.Context) error {
+	return e.next.Shutdown(ctx)
+}
+
+func shouldForceSampleSpan(span sdktrace.ReadOnlySpan, policy Policy) bool {
+	if span.Status().Code == codes.Error {
+		return true
+	}
+	if policy.HighLatencyThreshold > 0 && span.EndTime().Sub(span.StartTime()) >= policy.HighLatencyThreshold {
+		return true
+	}
+
+	return shouldForceSampleAttrs(span.Attributes())
+}
+
+type logFilteringExporter struct {
+	next   sdklog.Exporter
+	policy Policy
+}
+
+func (e *logFilteringExporter) Export(ctx context.Context, records []sdklog.Record) error {
+	filtered := make([]sdklog.Record, 0, len(records))
+	for _, record := range records {
+		if shouldKeepLogRecord(record, e.policy) {
+			filtered = append(filtered, record.Clone())
+		}
+	}
+
+	if len(filtered) == 0 {
+		return nil
+	}
+
+	return e.next.Export(ctx, filtered)
+}
+
+func (e *logFilteringExporter) Shutdown(ctx context.Context) error {
+	return e.next.Shutdown(ctx)
+}
+
+func (e *logFilteringExporter) ForceFlush(ctx context.Context) error {
+	return e.next.ForceFlush(ctx)
+}
+
+func shouldKeepLogRecord(record sdklog.Record, policy Policy) bool {
+	severity := record.Severity()
+	if severity == logapi.SeverityUndefined {
+		return true
+	}
+
+	return severity >= policy.LogMinSeverity
 }
 
 func (m Mode) isValid() bool {
