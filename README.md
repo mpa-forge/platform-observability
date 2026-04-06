@@ -5,7 +5,8 @@ Shared observability packages and modules for the platform blueprint.
 ## Current Scope
 
 This repository currently provides the backend shared observability package used
-by backend services during Phase 2 startup wiring.
+by backend services during Phase 2 startup wiring and the Phase 3 dual-mode
+telemetry policy baseline.
 
 The first consumer is `backend-api`.
 Richer instrumentation policy, backend-worker adoption, and frontend or browser
@@ -63,6 +64,13 @@ method that services can call during process teardown.
 
 ## Phase 2 Limitations
 
-This repo intentionally does not claim full instrumentation coverage yet.
-Phase 2 only establishes the shared startup and runtime contract.
-Detailed signal policy and broader instrumentation land in later phases.
+This repo still does not claim full instrumentation coverage across every
+backend integration point. It now owns the shared Phase 3 profile policy for:
+
+- trace sampling defaults per environment and profile
+- forced export for errors and high-latency traces
+- direct-mode log severity thresholds
+- direct-mode request-duration metric reduction in the `cost` profile
+
+Collector-specific downstream processors and full worker adoption still land in
+later phases.
